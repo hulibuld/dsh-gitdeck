@@ -1,0 +1,9 @@
+node_modules/
+.github-ca-cache.pem
+*.log
+.DS_Store
+
+# 只留本地，不上传
+交接文档.md
+交接文档-*.md
+HANDOFF.local.md
