@@ -13,8 +13,7 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE",
-    "tests"
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
