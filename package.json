@@ -1,7 +1,7 @@
 {
   "name": "dsh-gitdeck",
-  "version": "0.3.2",
-  "description": "Git 操作台：在 DSH 里连接你的 GitHub 账号，让 AI 以你的身份建仓库、传文件、读 PR、查 Actions。OAuth 设备流与 Token 两种接法，只读模式与调用留痕开箱可用。",
+  "version": "0.4.0",
+  "description": "GitDeck for DeepSeek Harness (DSH)：连接你的 GitHub 账号，让 AI 通过 gitdeck_github_api 与 gitdeck_publish 建仓、传项目、读 PR、查 Actions。零托管 OAuth / PAT、只读模式与调用留痕开箱可用。",
   "type": "module",
   "main": "lib/host.js",
   "exports": {
@@ -13,6 +13,7 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "dsh": {
@@ -58,6 +59,9 @@
     "type": "git",
     "url": "git+https://github.com/hulibuld/dsh-gitdeck.git"
   },
+  "dependencies": {
+    "undici": "^7.29.0"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1"
   },
@@ -76,8 +80,5 @@
   },
   "scripts": {
     "test": "node tests/smoke.mjs && node tests/client.mjs"
-  },
-  "optionalDependencies": {
-    "undici": "^7.29.0"
   }
 }

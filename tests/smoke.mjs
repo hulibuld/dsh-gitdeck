@@ -6,7 +6,7 @@
  *
  *   node tests/smoke.mjs
  */
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -16,14 +16,13 @@ import { fileURLToPath } from 'node:url'
 const home = mkdtempSync(join(tmpdir(), 'gitdeck-test-'))
 process.env.DSH_HOME = home
 
-const { apply, name } = await import('../lib/host.js')
+const { apply, name, resolveClient } = await import('../lib/host.js')
 const { resolveUrl } = await import('../lib/github.js')
 const { handleRequest } = await import('../lib/routes.js')
 const { createTool } = await import('../lib/tool.js')
 const store = await import('../lib/store.js')
-const { resolveClient } = await import('../lib/embedded.js')
 const { newPkceAndState, buildAuthorizeUrl, createLoopbackLogin } = await import('../lib/oauth-loopback.js')
-const { parseDohAnswer } = await import('../lib/net.js')
+const { parseDohAnswer, parseDohRecord, dohResolve, clearDispatchers } = await import('../lib/net.js')
 
 let passed = 0
 const check = (label, fn) => {
@@ -125,7 +124,16 @@ check('中文路径按段编码', () => {
   const url = resolveUrl('/repos/o/r/contents/测试资料/README.md')
   assert.ok(url.endsWith('/contents/%E6%B5%8B%E8%AF%95%E8%B5%84%E6%96%99/README.md'))
 })
-check('拒绝 .. 越界', () => assert.equal(resolveUrl('/repos/../../etc/passwd'), null))
+check('放行 compare/main...feature 范围语法', () => {
+  const url = resolveUrl('/repos/o/r/compare/main...feature')
+  assert.ok(url && url.endsWith('/compare/main...feature'))
+})
+check('拒绝 .. 与 %2e%2e 越界', () => {
+  assert.equal(resolveUrl('/repos/../../etc/passwd'), null)
+  assert.equal(resolveUrl('/repos/%2e%2e/secret'), null)
+  assert.equal(resolveUrl('//evil.test/x'), null)
+  assert.equal(resolveUrl('/repos/o/r#frag'), null)
+})
 check('拒绝不以 / 开头', () => assert.equal(resolveUrl('repos/a/b'), null))
 check('拒绝反斜杠', () => assert.equal(resolveUrl('/a\\b'), null))
 check('拒绝空路径', () => assert.equal(resolveUrl(''), null))
@@ -134,12 +142,15 @@ check('拒绝空路径', () => assert.equal(resolveUrl(''), null))
 console.log('接口')
 // socketAddress 默认 127.0.0.1：老用例都按本机访问算，保持向后兼容。
 function fakeRequest(method, url, body, headers = {}, socketAddress = '127.0.0.1') {
-  const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+  const normalizedHeaders = { ...headers }
+  const hasContentType = Object.keys(normalizedHeaders).some((k) => k.toLowerCase() === 'content-type')
+  if (body !== undefined && !hasContentType) normalizedHeaders['content-type'] = 'application/json'
+  const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
   return Object.assign(
     (async function* () {
       for (const chunk of chunks) yield chunk
     })(),
-    { method, url, headers, socket: { remoteAddress: socketAddress } },
+    { method, url, headers: normalizedHeaders, socket: { remoteAddress: socketAddress } },
   )
 }
 async function fakeResponse() {
@@ -206,17 +217,19 @@ console.log('工具')
   })
 }
 
-// ── 5. 内置凭据解析 ──────────────────────────────────────────────────────
-console.log('内置凭据')
-check('config 覆盖 clientId/clientSecret', () => {
+// ── 5. 凭据解析（零内置托管 OAuth App）──────────────────────────────────
+console.log('凭据解析')
+check('config 覆盖 clientId/clientSecret 且 source=config', () => {
   const c = resolveClient({ clientId: 'cid', clientSecret: 'sec' })
   assert.equal(c.clientId, 'cid')
   assert.equal(c.clientSecret, 'sec')
+  assert.equal(c.source, 'config')
 })
-check('未配置时返回字符串（可能为空）', () => {
+check('未配置时返回空串且 source=null（无内置 OAuth App）', () => {
   const c = resolveClient({})
-  assert.equal(typeof c.clientId, 'string')
-  assert.equal(typeof c.clientSecret, 'string')
+  assert.equal(c.clientId, '')
+  assert.equal(c.clientSecret, '')
+  assert.equal(c.source, null)
 })
 
 // ── 6. loopback PKCE 纯函数 ──────────────────────────────────────────────
@@ -261,14 +274,57 @@ await (async () => {
   })
 })()
 
-// ── 8. DNS/DoH 解析 ──────────────────────────────────────────────────────
+// ── 8. DNS/DoH 解析与 TTL 缓存 ───────────────────────────────────────────
 console.log('DNS/DoH')
-check('parseDohAnswer 取第一条 A 记录', () => {
+check('parseDohAnswer 与 parseDohRecord（TTL 钳位 [30, 600]）', () => {
   assert.equal(parseDohAnswer({ Answer: [{ type: 5, data: 'x' }, { type: 1, data: '140.82.112.4' }] }), '140.82.112.4')
   assert.equal(parseDohAnswer({}), undefined)
+  assert.deepEqual(parseDohRecord({ Answer: [{ type: 1, data: '1.2.3.4', TTL: 5 }] }), { ip: '1.2.3.4', ttl: 30 })
+  assert.deepEqual(parseDohRecord({ Answer: [{ type: 1, data: '1.2.3.4', TTL: 9999 }] }), { ip: '1.2.3.4', ttl: 600 })
 })
+{
+  const origFetch = globalThis.fetch
+  let fetchHits = 0
+  try {
+    clearDispatchers()
+    globalThis.fetch = async () => {
+      fetchHits += 1
+      return { ok: true, json: async () => ({ Answer: [{ type: 1, data: '140.82.112.4', TTL: 120 }] }) }
+    }
+    const ip1 = await dohResolve('api.github.com')
+    const ip2 = await dohResolve('api.github.com')
+    check('dohResolve 命中 TTL 缓存（同域名仅请求一次）', () => {
+      assert.equal(ip1, '140.82.112.4')
+      assert.equal(ip2, '140.82.112.4')
+      assert.equal(fetchHits, 1)
+    })
 
-// ── 9. 路由集成：/oauth/start（本机→loopback）、/status、/oauth/cancel ──
+    clearDispatchers()
+    fetchHits = 0
+    globalThis.fetch = async () => { fetchHits += 1; return { ok: false } }
+    const miss1 = await dohResolve('github.com')
+    const miss2 = await dohResolve('github.com')
+    check('dohResolve 失败不负缓存（二次请求仍重查）', () => {
+      assert.equal(miss1, undefined)
+      assert.equal(miss2, undefined)
+      assert.equal(fetchHits, 2)
+    })
+
+    clearDispatchers()
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('aborted')))
+    })
+    const timedOut = await dohResolve('timeout.invalid', undefined, 25)
+    check('dohResolve 超时自动 abort 并返回 undefined', () => {
+      assert.equal(timedOut, undefined)
+    })
+  } finally {
+    clearDispatchers()
+    globalThis.fetch = origFetch
+  }
+}
+
+// ── 9. 路由集成：POST /oauth/start、CSRF 校验、/client clear ──────────────
 console.log('路由集成')
 {
   const ctx2 = {
@@ -280,23 +336,43 @@ console.log('路由集成')
       fn({ tools: { register() {} }, systemPrompt: { section() {} } })
     },
   }
-  // 用带凭据的 config 再装配一次，让登录会话具备 loopback 能力
   apply(ctx2, { clientId: 'cid', clientSecret: 'sec' })
 
+  const getStartRes = await fakeResponse()
+  await handleRequest(fakeRequest('GET', '/dsh-gitdeck/oauth/start', undefined, { host: '127.0.0.1:3080' }), getStartRes)
+  check('GET /oauth/start 已禁用（返回 404，必须 POST）', () => {
+    assert.equal(getStartRes.state.status, 404)
+  })
+
+  const badScopeRes = await fakeResponse()
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/oauth/start', { scopes: ['bad scope!'] }, { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' }),
+    badScopeRes,
+  )
+  check('POST /oauth/start 非法 scope 返回 400', () => {
+    assert.equal(badScopeRes.state.status, 400)
+  })
+
   const startRes = await fakeResponse()
-  await handleRequest(fakeRequest('GET', '/dsh-gitdeck/oauth/start', undefined, { host: '127.0.0.1:3080' }), startRes)
-  check('本机 /oauth/start 走 loopback 并给出 PKCE authUrl', () => {
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/oauth/start', { mode: 'loopback', scopes: ['read:user', 'repo'] }, { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' }),
+    startRes,
+  )
+  check('POST /oauth/start 走 loopback 并透传本次 scopes', () => {
     assert.equal(startRes.state.status, 200)
     const p = JSON.parse(startRes.state.body)
     assert.equal(p.mode, 'loopback')
     assert.ok(String(p.authUrl).includes('code_challenge='))
+    assert.ok(String(p.authUrl).includes('scope=read%3Auser+repo'))
   })
 
   const stRes = await fakeResponse()
   await handleRequest(fakeRequest('GET', '/dsh-gitdeck/status', undefined, { host: '127.0.0.1:3080' }), stRes)
-  check('/status 带 oauth 会话态', () => {
+  check('/status 带 oauth 会话态且未污染默认 scopes', () => {
     const p = JSON.parse(stRes.state.body)
     assert.equal(p.oauth.status, 'pending')
+    assert.equal(p.client.source, 'config')
+    assert.deepEqual(p.client.defaultScopes, ['read:user', 'repo'])
   })
 
   const cancelRes = await fakeResponse()
@@ -305,63 +381,135 @@ console.log('路由集成')
     const p = JSON.parse(cancelRes.state.body)
     assert.equal(p.status, 'idle')
   })
+
+  const crossSiteRes = await fakeResponse()
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/settings', { readOnly: true }, { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' }),
+    crossSiteRes,
+  )
+  check('Sec-Fetch-Site: cross-site → 403', () => assert.equal(crossSiteRes.state.status, 403))
+
+  const badCtRes = await fakeResponse()
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/settings', 'readOnly=1', { host: '127.0.0.1:3080', 'content-type': 'text/plain' }),
+    badCtRes,
+  )
+  check('非 JSON Content-Type 写请求 → 415', () => assert.equal(badCtRes.state.status, 415))
+
+  const saveClientRes = await fakeResponse()
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/client', { clientId: 'Ov23liTest123456' }, { host: '127.0.0.1:3080' }),
+    saveClientRes,
+  )
+  check('POST /client 保存 clientId 成功', () => {
+    assert.equal(saveClientRes.state.status, 200)
+    assert.equal(store.readAuth()?.clientId, 'Ov23liTest123456')
+  })
+
+  const clearClientRes = await fakeResponse()
+  await handleRequest(
+    fakeRequest('POST', '/dsh-gitdeck/client', { clear: true }, { host: '127.0.0.1:3080' }),
+    clearClientRes,
+  )
+  check('POST /client { clear: true } 清除已保存 clientId', () => {
+    assert.equal(clearClientRes.state.status, 200)
+    assert.equal(store.readAuth()?.clientId ?? '', '')
+  })
 }
 
-// ── 10. 发布到 GitHub（目录遍历 + Git Data API 流程，用 mock apiFn）──────
+// ── 10. 发布到 GitHub（混合内联 + 二进制/空文件 blob + 可执行权限 + 空仓 409 自举）──
 console.log('发布/上传')
 {
-  const { publishProject, walkProject } = await import('../lib/publish.js')
+  const { publishProject, walkProject, classifyFile } = await import('../lib/publish.js')
   const srcDir = mkdtempSync(join(tmpdir(), 'gd-src-'))
   mkdirSync(join(srcDir, 'sub'))
-  writeFileSync(join(srcDir, 'README.md'), '# hi')
+  writeFileSync(join(srcDir, 'README.md'), '# hi 你好')
   writeFileSync(join(srcDir, 'sub', 'a.txt'), 'A')
+  writeFileSync(join(srcDir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]))
+  writeFileSync(join(srcDir, 'empty1.txt'), '')
+  writeFileSync(join(srcDir, 'empty2.txt'), '')
+  writeFileSync(join(srcDir, 'run.sh'), '#!/bin/sh\necho ok\n')
+  if (process.platform !== 'win32') chmodSync(join(srcDir, 'run.sh'), 0o755)
   mkdirSync(join(srcDir, 'node_modules'))
   writeFileSync(join(srcDir, 'node_modules', 'x.js'), 'skip')
 
   const picked = walkProject(srcDir)
   check('walkProject 收集文件并跳过 node_modules', () => {
-    assert.deepEqual(picked.map((f) => f.path).sort(), ['README.md', 'sub/a.txt'])
+    assert.deepEqual(picked.map((f) => f.path).sort(), ['README.md', 'empty1.txt', 'empty2.txt', 'logo.png', 'run.sh', 'sub/a.txt'])
+  })
+  check('classifyFile 正确区分 inline / empty / blob', () => {
+    assert.equal(classifyFile(Buffer.from('# hi 你好')).kind, 'inline')
+    assert.equal(classifyFile(Buffer.alloc(0)).kind, 'empty')
+    assert.equal(classifyFile(Buffer.from([0x89, 0x50, 0x00])).kind, 'blob')
+    assert.equal(classifyFile(Buffer.from([0xff, 0xfe])).kind, 'blob')
   })
 
-  const calls = []
-  const written = []
+  let createRepoBody = null
+  const blobBodies = []
   const treeBodies = []
+  const patchBodies = []
+  let bootstrapPut = false
   const mockApi = async (method, path, body) => {
-    calls.push(`${method} ${path}`)
-    if (method !== 'GET') written.push(`${method} ${path}`)
     if (method === 'GET' && path === '/user') return { status: 200, body: JSON.stringify({ login: 'octo' }) }
     if (method === 'GET' && path === '/repos/octo/demo') return { status: 404, body: '{}' }
-    if (method === 'POST' && path === '/user/repos') return { status: 201, body: JSON.stringify({ name: 'demo' }) }
-    if (method === 'GET' && path.endsWith('/git/ref/heads/main')) return { status: 404, body: '{}' }
+    if (method === 'POST' && path === '/user/repos') {
+      createRepoBody = body
+      return { status: 201, body: JSON.stringify({ name: 'demo', default_branch: 'main' }) }
+    }
+    if (method === 'GET' && path.endsWith('/git/ref/heads/main')) return { status: 409, body: JSON.stringify({ message: 'Git Repository is empty.' }) }
+    if (method === 'PUT' && path.endsWith('/contents/.dsh-gitdeck-init')) {
+      bootstrapPut = true
+      return { status: 201, body: '{}' }
+    }
+    if (method === 'POST' && path.endsWith('/git/blobs')) {
+      blobBodies.push(body)
+      return { status: 201, body: JSON.stringify({ sha: `blob_${blobBodies.length}` }) }
+    }
     if (method === 'POST' && path.endsWith('/git/trees')) {
       treeBodies.push(body)
       return { status: 201, body: JSON.stringify({ sha: 'tree1' }) }
     }
     if (method === 'POST' && path.endsWith('/git/commits')) return { status: 201, body: JSON.stringify({ sha: 'commit1' }) }
-    if (method === 'POST' && path.endsWith('/git/refs')) return { status: 201, body: '{}' }
+    if (method === 'PATCH' && path.endsWith('/git/refs/heads/main')) {
+      patchBodies.push(body)
+      return { status: 200, body: '{}' }
+    }
     return { status: 500, body: JSON.stringify({ message: 'unexpected ' + method + ' ' + path }) }
   }
-  const out = await publishProject({ dir: srcDir, repo: 'demo', apiFn: mockApi })
-  check('publishProject 走完建仓→tree→commit→ref', () => {
-    assert.equal(out.owner, 'octo')
-    assert.equal(out.files, 2)
-    assert.equal(out.commit, 'commit1')
-    assert.ok(calls.includes('POST /user/repos'))
-    assert.ok(calls.includes('POST /repos/octo/demo/git/refs'))
+
+  const preview = await publishProject({ dir: srcDir, repo: 'demo', apiFn: mockApi, dryRun: true })
+  check('dryRun 返回私有默认、二进制数与估算请求数', () => {
+    assert.equal(preview.dryRun, true)
+    assert.equal(preview.willBePrivate, true)
+    assert.equal(preview.binaryFiles, 1)
+    assert.ok(preview.estimatedRequests >= 5)
   })
-  check('内容内联进 tree：一个 blob 请求都不发（这是限流问题消失的原因）', () => {
-    assert.equal(written.filter((c) => c.includes('/git/blobs')).length, 0)
-    // 2 个文件 → 只有 tree / commit / refs 三个写请求，外加建仓那次。
+
+  const out = await publishProject({ dir: srcDir, repo: 'demo', apiFn: mockApi })
+  check('publishProject 默认建私有仓 + 空仓 409 自举 + 混合上传', () => {
+    assert.equal(out.owner, 'octo')
+    assert.equal(out.files, 6)
+    assert.equal(out.binaryFiles, 1)
+    assert.equal(out.commit, 'commit1')
+    assert.equal(createRepoBody.private, true)
+    assert.equal(bootstrapPut, true)
+    assert.equal(patchBodies.length, 1)
+    assert.equal(patchBodies[0].force, true)
+  })
+  check('纯文本原文内联（非 base64），二进制与空文件走 git/blobs 且复用空 blob', () => {
+    assert.equal(blobBodies.length, 2, '1 个二进制 + 1 个复用的空 blob')
     assert.equal(treeBodies.length, 1)
-    const entries = treeBodies[0].tree
-    assert.equal(entries.length, 2)
-    // 每个条目必须自己带内容，而不是只有 sha 引用。
-    for (const entry of entries) {
-      assert.equal(typeof entry.content, 'string')
-      assert.ok(entry.content.length > 0)
-      assert.equal(entry.sha, undefined)
+    assert.equal(treeBodies[0].base_tree, undefined, '空仓自举后不带 base_tree，避免残留占位文件')
+    const byPath = Object.fromEntries(treeBodies[0].tree.map((e) => [e.path, e]))
+    assert.equal(byPath['README.md'].content, '# hi 你好')
+    assert.equal(byPath['README.md'].sha, undefined)
+    assert.equal(byPath['logo.png'].content, undefined)
+    assert.ok(byPath['logo.png'].sha)
+    assert.equal(byPath['empty1.txt'].sha, byPath['empty2.txt'].sha)
+    if (process.platform !== 'win32') {
+      assert.equal(byPath['run.sh'].mode, '100755')
+      assert.equal(byPath['README.md'].mode, '100644')
     }
-    assert.equal(treeBodies[0].base_tree, undefined, '新建分支时不该带 base_tree')
   })
   rmSync(srcDir, { recursive: true, force: true })
 
@@ -682,6 +830,32 @@ console.log('token 续期')
       assert.equal(longLived, 'tok_old')
       assert.equal(seen.length, 0)
     })
+
+    // verifyStoredToken 并发去重（single-flight）
+    write({ token: 'tok_verify_ok', refreshToken: '' })
+    seen.length = 0
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), body: init?.body ?? '' })
+      await new Promise((r) => setTimeout(r, 20))
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ login: 'octo', name: 'Octo' }),
+        text: async () => JSON.stringify({ login: 'octo', name: 'Octo' }),
+        headers: { get: () => 'read:user, repo' },
+      }
+    }
+    const [v1, v2] = await Promise.all([auth.verifyStoredToken(), auth.verifyStoredToken()])
+    check('verifyStoredToken 并发调用复用同一请求（single-flight）', () => {
+      assert.equal(v1.verified, true)
+      assert.equal(v2.verified, true)
+      assert.equal(seen.length, 1)
+    })
+
+    store.writeAuth(null)
+    check('writeAuth(null) 删除凭据文件', () => {
+      assert.equal(existsSync(store.resolveAuthPath()), false)
+    })
   } finally {
     globalThis.fetch = realFetch
   }
@@ -724,6 +898,7 @@ console.log('undici 缺失')
   const here = fileURLToPath(new URL('..', import.meta.url))
   const sandbox = mkdtempSync(join(tmpdir(), 'gd-noundici-'))
   mkdirSync(join(sandbox, 'lib'))
+  writeFileSync(join(sandbox, 'package.json'), JSON.stringify({ type: 'module' }))
   cpSync(join(here, 'lib', 'net.js'), join(sandbox, 'lib', 'net.js'))
 
   const probe = `
@@ -776,10 +951,11 @@ console.log('内联 tree 的增量与分批')
 {
   const { publishProject, chunkByBytes, MAX_TREE_BODY_BYTES } = await import('../lib/publish.js')
 
-  // 分支已存在：必须带 base_tree，否则等于清空远端。
+  // 分支已存在：必须带 base_tree，且 PATCH 严禁 force: true。
   const incDir = mkdtempSync(join(tmpdir(), 'gd-inc-'))
   writeFileSync(join(incDir, 'only.txt'), 'x')
   const incTrees = []
+  let incPatchBody = null
   const incApi = async (method, path, body) => {
     if (method === 'GET' && path === '/user') return { status: 200, body: JSON.stringify({ login: 'octo' }) }
     if (method === 'GET' && path === '/repos/octo/demo') return { status: 200, body: '{}' }
@@ -791,20 +967,21 @@ console.log('内联 tree 的增量与分批')
     }
     if (method === 'POST' && path.endsWith('/git/trees')) { incTrees.push(body); return { status: 201, body: JSON.stringify({ sha: 'newtree' }) } }
     if (method === 'POST' && path.endsWith('/git/commits')) return { status: 201, body: JSON.stringify({ sha: 'c2' }) }
-    if (method === 'PATCH' && path.includes('/git/refs/heads/')) return { status: 200, body: '{}' }
+    if (method === 'PATCH' && path.includes('/git/refs/heads/')) { incPatchBody = body; return { status: 200, body: '{}' } }
     return { status: 500, body: JSON.stringify({ message: 'unexpected ' + method + ' ' + path }) }
   }
   await publishProject({ dir: incDir, repo: 'demo', apiFn: incApi })
-  check('分支已存在时 tree 带 base_tree=父树（不清空远端）', () => {
+  check('分支已存在时 tree 带 base_tree=父树且 PATCH 不带 force', () => {
     assert.equal(incTrees.length, 1)
     assert.equal(incTrees[0].base_tree, 'parenttree')
+    assert.equal(incPatchBody.force, undefined)
   })
   rmSync(incDir, { recursive: true, force: true })
 
-  // 按字节分批：每批的 base_tree 接上一批产出的 tree，最后只建一个 commit。
+  // 按真实 JSON 字节分批：8 个 900KB 纯文本文件（<=1MB 保持 inline，总计 ~7.2MB > 6MB）
   const bigDir = mkdtempSync(join(tmpdir(), 'gd-big-'))
-  for (let i = 0; i < 4; i += 1) {
-    writeFileSync(join(bigDir, `big${i}.bin`), Buffer.alloc(Math.ceil(MAX_TREE_BODY_BYTES / 2), 65))
+  for (let i = 0; i < 8; i += 1) {
+    writeFileSync(join(bigDir, `big${i}.txt`), 'A'.repeat(900 * 1024))
   }
   const bigTrees = []
   let commitCount = 0
@@ -823,9 +1000,9 @@ console.log('内联 tree 的增量与分批')
     return { status: 500, body: JSON.stringify({ message: 'unexpected ' + method + ' ' + path }) }
   }
   const bigOut = await publishProject({ dir: bigDir, repo: 'demo', apiFn: bigApi })
-  check('超预算的目录按字节切成多批 tree 请求', () => {
+  check('超预算的目录按真实 JSON 字节切成多批 tree 请求', () => {
     assert.ok(bigTrees.length >= 2, `实际 ${bigTrees.length} 批`)
-    assert.equal(bigOut.files, 4)
+    assert.equal(bigOut.files, 8)
   })
   check('分批用 base_tree 链起来：第二批接第一批的 tree sha', () => {
     assert.equal(bigTrees[0].base_tree, undefined)
@@ -836,8 +1013,8 @@ console.log('内联 tree 的增量与分批')
     assert.equal(commitCount, 1)
     assert.equal(refCount, 1)
   })
-  check('chunkByBytes 按 1.4 倍放大估算，不会把单批撑过预算', () => {
-    const fake = [{ path: 'a', content: Buffer.alloc(MAX_TREE_BODY_BYTES, 65) }]
+  check('chunkByBytes 精确计算 JSON UTF-8 字节且不丢单条超大项', () => {
+    const fake = [{ path: 'a', mode: '100644', type: 'blob', content: 'A'.repeat(MAX_TREE_BODY_BYTES) }]
     assert.equal(chunkByBytes(fake, MAX_TREE_BODY_BYTES).length, 1, '单个超大文件仍然单独成批，不丢')
     assert.equal(chunkByBytes([], 100).length, 0)
   })
